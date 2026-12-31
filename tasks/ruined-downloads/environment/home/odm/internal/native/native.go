@@ -1,0 +1,110 @@
+// Package native implements the Chrome/Firefox native-messaging stdio protocol:
+// a 4-byte little-endian length followed by a UTF-8 JSON payload.
+package native
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+)
+
+// maxMessage caps a single inbound message (Chrome allows up to 64 MiB).
+const maxMessage = 64 << 20
+
+// Message is a request from the browser extension.
+type Message struct {
+	Type        string            `json:"type"`
+	URL         string            `json:"url"`
+	Filename    string            `json:"filename"`
+	Referrer    string            `json:"referrer"`
+	Cookies     string            `json:"cookies"`
+	Headers     map[string]string `json:"headers"`
+	Connections int               `json:"connections"`
+	Dir         string            `json:"dir"`
+	// Hints the browser has: the page title (a better name for media than
+	// "videoplayback"), MIME type, size and the browser's user agent.
+	Title     string `json:"title"`
+	Mime      string `json:"mime"`
+	Size      int64  `json:"size"`
+	UserAgent string `json:"userAgent"`
+	// Kind is "stream" for an HLS/DASH playlist the extension saw the
+	// page's player load; anything else is a plain file.
+	Kind string `json:"kind"`
+}
+
+// Reply is the response sent back to the extension.
+type Reply struct {
+	OK      bool    `json:"ok"`
+	Error   string  `json:"error,omitempty"`
+	ID      string  `json:"id,omitempty"`
+	Message string  `json:"message,omitempty"`
+	Config  *Config `json:"config,omitempty"`
+}
+
+// Config is what the extension needs from ODM's settings, answered to a
+// "config" message so the takeover list is edited in one place.
+type Config struct {
+	FileTypes    []string `json:"fileTypes"`
+	ExcludeSites []string `json:"excludeSites"`
+}
+
+// ReadMessage reads one framed message.
+func ReadMessage(r io.Reader) (Message, error) {
+	var m Message
+	var hdr [4]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return m, err
+	}
+	n := binary.LittleEndian.Uint32(hdr[:])
+	if n == 0 {
+		return m, errors.New("native: empty message")
+	}
+	if n > maxMessage {
+		return m, fmt.Errorf("native: message too large (%d bytes)", n)
+	}
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return m, err
+	}
+	if err := json.Unmarshal(buf, &m); err != nil {
+		return m, fmt.Errorf("native: invalid json: %w", err)
+	}
+	return m, nil
+}
+
+// WriteMessage frames and writes one value.
+func WriteMessage(w io.Writer, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], uint32(len(data)))
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	_, err = w.Write(data)
+	return err
+}
+
+// Serve reads messages until EOF, replying to each one. It returns nil on a
+// clean EOF (the browser closed the port).
+func Serve(r io.Reader, w io.Writer, handle func(Message) Reply) error {
+	for {
+		msg, err := ReadMessage(r)
+		if err != nil {
+			switch {
+			case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+				return nil
+			default:
+				_ = WriteMessage(w, Reply{Error: err.Error()})
+				return nil
+			}
+		}
+		if err := WriteMessage(w, handle(msg)); err != nil {
+			return err
+		}
+	}
+}

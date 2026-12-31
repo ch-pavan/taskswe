@@ -1,0 +1,376 @@
+import React, { useState, useMemo, useEffect, useRef } from 'react';
+import type { TimeEntry } from '../types';
+import { format } from 'date-fns/format';
+import { startOfDay } from 'date-fns/startOfDay';
+import { endOfDay } from 'date-fns/endOfDay';
+import { parseISO } from 'date-fns/parseISO';
+import { exportToPdf } from '../services/pdfService';
+import { exportToCsv } from '../services/csvService';
+import { useAppContext } from '../contexts/AppContext';
+import { formatDuration, entryDuration, formatClock, periodBounds } from '../entryTimes';
+import type { Period } from '../entryTimes';
+import ExportModal from './ExportModal';
+import type { ExportOptions } from './ExportModal';
+import PeriodFilter from './PeriodFilter';
+import { SECTION_LABEL, CARD_BUTTON } from '../ui';
+import { Search, X, SlidersHorizontal, Download } from 'lucide-react';
+
+interface TimeTableProps {
+  entries: TimeEntry[];
+  isLoading?: boolean;
+  onEdit: (entry: TimeEntry) => void;
+  invoiceNumbers: Map<string, string>;
+  isExportOpen: boolean;
+  onCloseExport: () => void;
+  onOpenExport: () => void;
+  className?: string;
+  menuButton?: React.ReactNode;
+}
+
+
+// Literal class names so Tailwind can detect them.
+const ROW_GRID_BASE = 'grid-cols-[14px_minmax(0,1fr)_auto] gap-x-3.5 lg:gap-5';
+const ROW_GRID_24H = 'lg:grid-cols-[18px_132px_240px_minmax(0,1fr)_96px]';
+const ROW_GRID_12H = 'lg:grid-cols-[18px_162px_240px_minmax(0,1fr)_96px]';
+
+// ponytail: fixed page size, no virtualization. Virtualize if users scroll thousands of rows.
+const PAGE = 150;
+
+const ACTIVE_ICON = 'border border-primary bg-primary/10 text-primary';
+
+const ActivityText: React.FC<{
+  text: string;
+  expanded: boolean;
+  onToggle: () => void;
+  moreLabel: string;
+  lessLabel: string;
+}> = ({ text, expanded, onToggle, moreLabel, lessLabel }) => {
+  const [clipped, setClipped] = useState(false);
+  const ref = useRef<HTMLSpanElement>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || expanded) return;
+    const check = () => setClipped(el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight);
+    check();
+    const observer = new ResizeObserver(check);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [text, expanded]);
+
+  return (
+    <>
+      <span
+        ref={ref}
+        className={`min-w-0 text-sm text-muted leading-[1.45] lg:leading-normal ${
+          expanded ? 'flex-1 whitespace-pre-wrap wrap-break-word' : 'line-clamp-2 lg:line-clamp-none lg:truncate'
+        }`}
+      >
+        {text}
+      </span>
+      {(clipped || expanded) && (
+        <button
+          type="button"
+          onClick={(e) => { e.stopPropagation(); onToggle(); }}
+          className="self-start flex-none text-[13px] lg:text-sm font-semibold text-primary hover:text-primary-dark"
+        >
+          {expanded ? lessLabel : moreLabel}
+        </button>
+      )}
+    </>
+  );
+};
+
+const TimeTable: React.FC<TimeTableProps> = ({ entries, isLoading = false, onEdit, invoiceNumbers, isExportOpen, onCloseExport, onOpenExport, className = '', menuButton }) => {
+  const { settings, t, locale } = useAppContext();
+
+  const ROW_GRID = `${ROW_GRID_BASE} ${settings.timeFormat === '12h' ? ROW_GRID_12H : ROW_GRID_24H}`;
+
+  const [searchTerm, setSearchTerm] = useState('');
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [isFilterOpen, setIsFilterOpen] = useState(false);
+  const [period, setPeriod] = useState<Period>('all');
+  const [anchor, setAnchor] = useState<Date>(new Date());
+  const [expandedActivities, setExpandedActivities] = useState<Record<string, boolean>>({});
+  const [limit, setLimit] = useState(PAGE);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setExpandedActivities({});
+    setLimit(PAGE);
+  }, [searchTerm, period, anchor]);
+
+  useEffect(() => {
+    if (isSearchOpen) searchRef.current?.focus();
+  }, [isSearchOpen]);
+
+  const toggleSearch = () => setIsSearchOpen(open => !open);
+
+  const bounds = useMemo(() => periodBounds(period, anchor), [period, anchor]);
+
+  const filteredEntries = useMemo(() => {
+    const needle = searchTerm.toLowerCase();
+
+    return entries
+      .filter(entry => {
+        const textMatch = entry.client.toLowerCase().includes(needle)
+          || entry.activity.toLowerCase().includes(needle);
+        if (!textMatch) return false;
+        if (bounds && (entry.start < bounds.from.getTime() || entry.start > bounds.to.getTime())) return false;
+        return true;
+      })
+      .sort((a, b) => b.start - a.start);
+  }, [entries, searchTerm, bounds]);
+
+  const visibleEntries = useMemo(() => filteredEntries.slice(0, limit), [filteredEntries, limit]);
+  const hidden = filteredEntries.length - visibleEntries.length;
+
+  const dayGroups = useMemo(() => {
+    const groups: { key: string; label: string; total: number; items: TimeEntry[] }[] = [];
+    for (const entry of visibleEntries) {
+      const key = format(new Date(entry.start), 'yyyy-MM-dd');
+      let group = groups[groups.length - 1];
+      if (!group || group.key !== key) {
+        group = {
+          key,
+          label: format(new Date(entry.start), 'EEEE, dd.MM.yyyy', { locale }),
+          total: 0,
+          items: [],
+        };
+        groups.push(group);
+      }
+      group.items.push(entry);
+      group.total += entryDuration(entry, settings);
+    }
+    return groups;
+  }, [visibleEntries, locale, settings]);
+
+  const grandTotal = useMemo(
+    () => filteredEntries.reduce((acc, e) => acc + entryDuration(e, settings), 0),
+    [filteredEntries, settings]
+  );
+
+  const handleExport = (exportOptions: ExportOptions) => {
+    const { format: fileFormat, type, period: exportPeriod, anchor: exportAnchor, startDate: start, endDate: end, timesOnly, showCreatedAt, sortDesc } = exportOptions;
+
+    let entriesToExport: TimeEntry[];
+
+    if (type === 'currentView') {
+      entriesToExport = [...filteredEntries];
+    } else if (type === 'period') {
+      const range = periodBounds(exportPeriod ?? 'all', exportAnchor ? new Date(exportAnchor) : new Date());
+      entriesToExport = range
+        ? entries.filter(e => e.start >= range.from.getTime() && e.start <= range.to.getTime())
+        : [...entries];
+    } else {
+      if (!start || !end) {
+          onCloseExport();
+          return;
+      }
+      const startDate = startOfDay(parseISO(start));
+      const endDate = endOfDay(parseISO(end));
+
+      entriesToExport = entries.filter(entry => {
+          const entryDate = new Date(entry.start);
+          return entryDate >= startDate && entryDate <= endDate;
+      });
+    }
+
+    entriesToExport.sort((a, b) => sortDesc ? b.start - a.start : a.start - b.start);
+
+    if (fileFormat === 'csv') {
+      exportToCsv(entriesToExport, settings, t, timesOnly);
+    } else {
+      exportToPdf(entriesToExport, { timesOnly, showCreatedAt }, settings, t);
+    }
+
+    onCloseExport();
+  };
+
+  const toggleActivityExpansion = (id: string) => {
+    setExpandedActivities(prev => ({ ...prev, [id]: !prev[id] }));
+  };
+
+
+  return (
+    <>
+    <section className={`${className} flex-1 min-h-0 flex-col overflow-hidden`}>
+      <div className="flex-none lg:border-l border-divider px-5 lg:px-7 pt-3 lg:pt-6 pb-4 flex flex-col lg:flex-row lg:items-center gap-4 lg:gap-3.5">
+        <div className="flex items-center justify-between gap-3 lg:mr-auto">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {menuButton}
+            <h2 className="min-w-0 truncate text-[28px] lg:text-[22px] font-semibold text-light tracking-[-0.02em] lg:tracking-tight">{t('history')}</h2>
+          </div>
+          <div className="lg:hidden flex items-center gap-2 flex-none">
+            <button
+              type="button"
+              onClick={toggleSearch}
+              aria-label={isSearchOpen ? t('close') : t('search')}
+              aria-expanded={isSearchOpen}
+              className={`w-[38px] h-[38px] flex-none rounded-[12px] flex items-center justify-center transition-colors ${
+                searchTerm ? ACTIVE_ICON : CARD_BUTTON
+              }`}
+            >
+              <Search size={17} strokeWidth={2} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsFilterOpen(open => !open)}
+              aria-label={t('period')}
+              aria-expanded={isFilterOpen}
+              className={`w-[38px] h-[38px] flex-none rounded-[12px] flex items-center justify-center transition-colors ${
+                period === 'all' ? CARD_BUTTON : ACTIVE_ICON
+              }`}
+            >
+              <SlidersHorizontal size={17} strokeWidth={2} />
+            </button>
+            <button
+              type="button"
+              onClick={onOpenExport}
+              aria-label={t('exportModalTitle')}
+              className={`w-[38px] h-[38px] flex-none rounded-[12px] flex items-center justify-center ${CARD_BUTTON}`}
+            >
+              <Download size={17} strokeWidth={2} />
+            </button>
+          </div>
+        </div>
+
+        <div className={`${isSearchOpen ? 'block' : 'hidden'} lg:block relative lg:w-[280px]`}>
+          <Search size={15} strokeWidth={2} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-dim pointer-events-none" />
+          <input
+            ref={searchRef}
+            type="text"
+            placeholder={t('searchPlaceholder')}
+            value={searchTerm}
+            onChange={(e) => setSearchTerm(e.target.value)}
+            className="w-full h-[46px] lg:h-10 pl-9 pr-10 bg-card border border-border-color rounded-md lg:rounded-[13px] text-[15px] lg:text-sm transition"
+          />
+          {searchTerm && (
+            <button
+              type="button"
+              aria-label={t('clearSearch')}
+              onClick={() => { setSearchTerm(''); searchRef.current?.focus(); }}
+              className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full flex items-center justify-center text-dim hover:text-light hover:bg-elevated transition-colors"
+            >
+              <X size={15} strokeWidth={2.2} />
+            </button>
+          )}
+        </div>
+
+        <PeriodFilter
+          period={period}
+          onPeriodChange={setPeriod}
+          anchor={anchor}
+          onAnchorChange={setAnchor}
+          railClassName={isFilterOpen ? '' : 'max-lg:hidden'}
+        />
+      </div>
+
+      <div className="flex-1 min-h-0 overflow-y-auto lg:border-l border-divider px-5 lg:px-7 pb-6">
+        <div className={`${ROW_GRID} hidden lg:grid sticky top-0 z-10 items-center bg-darker pt-4 pb-2`}>
+          <span className={`${SECTION_LABEL} col-span-2`}>{t('period')}</span>
+          <span className={SECTION_LABEL}>{t('thClient')}</span>
+          <span className={SECTION_LABEL}>{t('thActivity')}</span>
+          <span className={`${SECTION_LABEL} text-right`}>{t('thDuration')}</span>
+        </div>
+
+        {dayGroups.length === 0 && (
+          <div className="text-center py-16 text-muted">
+            {isLoading ? t('loading') : t('noEntriesFound')}
+          </div>
+        )}
+
+        {dayGroups.map(group => (
+          <div key={group.key}>
+            <div className={`${settings.stickyDayHeaders ? 'sticky top-0 lg:top-10 z-5 bg-darker ' : ''}flex items-center gap-3.5 pt-0.5 pb-2.5 lg:pt-3.5 lg:pb-2.5`}>
+              <span className="text-xs lg:text-[13px] font-bold uppercase tracking-[0.12em] text-muted">{group.label}</span>
+              <span className="flex-1 h-px bg-divider" />
+            </div>
+
+            {group.items.map((entry, index) => {
+              const duration = entryDuration(entry, settings);
+              const isExpanded = !!expandedActivities[entry.id];
+              const isFirst = index === 0;
+              const isLast = index === group.items.length - 1;
+
+              return (
+                <div
+                  key={entry.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onEdit(entry)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onEdit(entry); }
+                  }}
+                  className={`${ROW_GRID} grid items-start -mx-3 px-3 pb-[18px] lg:py-3.5 rounded-[10px] cursor-pointer hover:bg-elevated focus-visible:bg-elevated outline-none transition-colors`}
+                >
+                  <div className="row-span-3 lg:row-span-1 lg:row-start-1 lg:col-start-1 self-stretch -mb-[18px] lg:-my-3.5 flex flex-col items-center">
+                    <span className={`w-0.5 h-1.5 lg:h-5 ${isFirst ? 'bg-transparent' : 'bg-border-color'}`} />
+                    <span className={`flex-none w-2.5 h-2.5 lg:w-[11px] lg:h-[11px] rounded-full ${
+                      entry === visibleEntries[0]
+                        ? 'bg-primary shadow-[0_0_0_4px_rgba(245,192,101,0.14)]'
+                        : 'border-2 border-[#3c424a] bg-darker'
+                    }`} />
+                    <span className={`flex-1 w-0.5 mt-0.5 ${isLast ? 'bg-transparent' : 'bg-border-color'}`} />
+                  </div>
+
+                  <span className="col-start-2 lg:row-start-1 lg:col-start-3 min-w-0 text-base lg:text-[15px] font-semibold text-light wrap-break-word lg:overflow-hidden lg:text-ellipsis lg:whitespace-nowrap">
+                    {entry.client}
+                    {invoiceNumbers.has(entry.id) && (
+                      <span className="ml-2.5 text-xs font-mono font-normal text-dim">{invoiceNumbers.get(entry.id)}</span>
+                    )}
+                  </span>
+
+                  <span className="col-start-3 lg:row-start-1 lg:col-start-5 text-base lg:text-[17px] font-mono tnum font-bold text-light text-right">
+                    {formatDuration(duration)}
+                  </span>
+
+                  <div className="col-start-2 col-span-2 lg:row-start-1 lg:col-start-4 lg:col-span-1 flex flex-col lg:flex-row lg:items-baseline gap-[5px] lg:gap-2.5 min-w-0 mt-[5px] lg:mt-0">
+                    <ActivityText
+                      text={entry.activity}
+                      expanded={isExpanded}
+                      onToggle={() => toggleActivityExpansion(entry.id)}
+                      moreLabel={t('more')}
+                      lessLabel={t('less')}
+                    />
+                  </div>
+
+                  <span className="col-start-2 col-span-2 lg:row-start-1 lg:col-start-2 lg:col-span-1 lg:whitespace-nowrap text-xs lg:text-[13px] font-mono tnum text-dim lg:text-muted mt-[5px] lg:mt-0 lg:pt-px">
+                    {formatClock(entry.start, settings)} – {entry.end ? formatClock(entry.end, settings) : '...'}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        ))}
+
+        {hidden > 0 && (
+          <button
+            type="button"
+            onClick={() => setLimit(l => l + PAGE)}
+            className="w-full h-11 mt-2 rounded-[12px] border border-border-color bg-card text-[15px] font-semibold text-primary hover:bg-elevated transition-colors"
+          >
+            {t('showMore', { count: hidden })}
+          </button>
+        )}
+      </div>
+
+      <div className="flex flex-none h-14 lg:h-16 border-t border-divider bg-dark items-center justify-end gap-[18px] px-5 lg:px-7">
+        <span className="text-sm font-semibold text-muted">{t('totalDuration')}</span>
+        <span className="text-xl font-mono tnum font-bold text-light">{formatDuration(grandTotal)}</span>
+      </div>
+
+    </section>
+    {/* Outside <section>: display:none on mobile would hide the dialog. */}
+    {isExportOpen && (
+      <ExportModal
+        onClose={onCloseExport}
+        onExport={handleExport}
+        summary={`${t('exportEntriesCount', { count: filteredEntries.length })} · ${formatDuration(grandTotal)}`}
+      />
+    )}
+    </>
+  );
+};
+
+export default TimeTable;

@@ -1,0 +1,16 @@
+{% extends "base.html" %}{% block page %}
+<form method="get" class="fields">
+<label>Day<input type="date" name="day" value="{{ day }}" onchange="if (this.value) this.form.submit()"></label>
+</form>
+{% if g.member %}<p><label><input type="checkbox" id="guest"> With guest</label></p>{% endif %}
+<table id="plan">
+<thead><tr><th>Hour</th>{% for n in (1, 2, 3) %}<th>Court {{ n }}</th>{% endfor %}</tr></thead>
+<tbody>
+{% for hour, start, cells in table %}<tr><td>{{ clock(hour) }}</td>
+{% for cell in cells %}<td>{{ cell.text }}{% for button in cell.buttons %}
+{% if button == "Cancel" %}<form method="post" action="{{ url_for('cancel_booking') }}"><input type="hidden" name="booking" value="{{ cell.booking }}"><input type="hidden" name="back" value="{{ url_for('plan', day=day) }}"><button>Cancel</button></form>
+{% else %}<form method="post" action="{{ url_for('change_plan') }}" onsubmit="this.guest.value = document.getElementById('guest')?.checked ? '1' : ''"><input type="hidden" name="start" value="{{ start }}"><input type="hidden" name="court" value="{{ cell.court }}"><input type="hidden" name="guest"><input type="hidden" name="back" value="{{ url_for('plan', day=day) }}"><input type="hidden" name="action" value="{{ button }}"><button>{{ button }}</button></form>{% endif %}{% endfor %}</td>
+{% endfor %}</tr>
+{% endfor %}</tbody>
+</table>
+{% endblock %}

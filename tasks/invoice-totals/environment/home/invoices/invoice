@@ -1,0 +1,72 @@
+#!/usr/bin/env node
+"use strict";
+
+// Makes invoices from the files in jobs: ./invoice 2026-014 [2026-015 ...]
+
+const fs = require("fs")
+    , path = require("path")
+    , Invoice = require("./nodeice/lib")
+    ;
+
+const STANDARD_VAT = 21;
+
+const here = (...parts) => path.join(__dirname, ...parts)
+    , read = file => JSON.parse(fs.readFileSync(here(file), "utf8"))
+    ;
+
+function make (number) {
+    const job = read(`jobs/${number}.json`)
+        , customers = read("customers.json")
+        , data = {
+              invoice: {
+                  number: job.number
+                , date: job.date
+                , dueDate: job.due
+                , explanation: job.note
+                , currency: { main: "EUR" }
+              }
+            , tasks: job.lines.map(line => ({
+                  description: line.description
+                , unit: line.unit
+                , quantity: line.quantity
+                , unitPrice: line.price
+                , discount: line.discount || 0
+                , vat: line.vat || STANDARD_VAT
+              }))
+          }
+        ;
+
+    if (!customers[job.customer]) {
+        throw new Error(`${number}: there is no customer "${job.customer}" in customers.json`);
+    }
+
+    if (job.currency) {
+        data.invoice.currency.secondary = job.currency.code;
+        data.currencyBalance = { main: 1, secondary: job.currency.rate };
+    }
+
+    new Invoice({
+        config: {
+            template: here("nodeice/template/index.html")
+          , tableRowBlock: here("nodeice/template/row.html")
+          , vatRowBlock: here("nodeice/template/vat.html")
+          , secondaryBlock: here("nodeice/template/secondary.html")
+        }
+      , data: data
+      , seller: read("me.json")
+      , buyer: customers[job.customer]
+    }).toHtml(here("out", `${number}.html`), err => {
+        if (err) { throw err; }
+        console.log(`out/${number}.html`);
+    });
+}
+
+const numbers = process.argv.slice(2);
+
+if (!numbers.length) {
+    console.error("Which invoice? For example: ./invoice 2026-014");
+    process.exit(1);
+}
+
+fs.mkdirSync(here("out"), { recursive: true });
+numbers.forEach(make);

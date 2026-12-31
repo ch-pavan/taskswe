@@ -1,0 +1,24 @@
+AddType application/manifest+json .webmanifest
+AddType application/javascript .js
+
+RewriteEngine On
+
+# API routes
+RewriteRule ^api/(.*)$ api/index.php [QSA,L]
+
+# Uploaded files — pass through
+RewriteCond %{REQUEST_URI} ^/(cookslate|crumble)/uploads/
+RewriteRule ^(.*)$ $1 [L]
+
+# Frontend static assets — pass through
+RewriteCond %{REQUEST_URI} ^/(cookslate|crumble)/frontend/dist/
+RewriteRule ^(.*)$ $1 [L]
+
+# Real 404 for non-SPA extensions bots love to probe (no legitimate route uses these)
+RewriteCond %{REQUEST_URI} \.(php|phtml|asp|aspx|jsp|cgi)$ [NC]
+RewriteRule ^ - [R=404,L]
+
+# SPA fallback — everything else to frontend index.html
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule ^(.*)$ frontend/dist/index.html [QSA,L]

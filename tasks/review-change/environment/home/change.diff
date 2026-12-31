@@ -1,0 +1,343 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -23,6 +23,7 @@
+     - [Supported commands](#supported-commands)
+       - [Calendar](#calendar)
+       - [Agenda](#agenda)
++      - [Plan](#plan)
+     - [Tags](#tags)
+     - [Hashtags](#hashtags)
+     - [Time tracking](#time-tracking)
+@@ -1035,6 +1036,7 @@
+ - listcontexts - show list of all context tags. Filters used by "list" are supported;
+ - listhashtags - show list of all hashtags. Filters used by "list" are supported.
+ - agenda - show tasks of a selected day on a time line
++- plan - show how much work is due on each of the coming days
+ 
+ Most of the commands can be abbreviated. Please refer to built-in TTDL help to get a list of full command names and their aliases.
+ 
+@@ -1202,6 +1204,28 @@
+ To do this, it tries to convert the value to a date first (so, values like `today` or `tomorrow` must work as expected).
+ If conversion is successful, the value is considered a date.
+ It means that you should not use tags that can be parsed as dates, see list of existing special values in the section [Human-readable dates](#human-readable-dates).
++
++#### Plan
++
++The command `plan` shows how much work is due on each of the coming days:
++
++```
++$ ttdl plan --from=2026-03-02 --days=3
++Day            Count     Time  Todos
++overdue            1    1h30m  4
++Mon 2026-03-02     2    2h15m  1 6
++Tue 2026-03-03     0       0m
++Wed 2026-03-04     1       0m  2
++no date            3      45m  3 5 7
++```
++
++- `--from` is the first day, today by default. `--days` is the number of days, the first one included. The default is `7`, and it can be from `1` to `366`. Every day is shown, also one without todos.
++- The last column has the same numbers as `ttdl list`, so you can use them in other commands.
++- `plan` takes the same filters as `list`, for example `ttdl plan +garden`, and skips the same hidden todos. It is about work that is still to be done, so completed todos never count, whatever the filter is.
++- The tag `est:` says how long a todo takes: `est:45m`, `est:2h`, or `est:1h30m`. If a todo has no such tag, or anything else in it, the todo counts but does not add any time.
++- `overdue` has the todos that were due before the first day, and `no date` the ones without a due date.
++- A recurrent todo counts on its due date and on every day it comes back, each time with its full time. If it is overdue, it is in `overdue` once, and also on the days it comes back.
++- For `plan`, the days a recurrent todo comes back are counted from its due date. A monthly todo keeps its day of the month: one that is due on the 30th comes back on the 30th, or on the last day of the month if the month is shorter. The same goes for a yearly todo that is due on February 29.
+ 
+ ### Tags
+ 
+diff --git a/src/conf.rs b/src/conf.rs
+--- a/src/conf.rs
++++ b/src/conf.rs
+@@ -7,7 +7,7 @@
+ use std::{env, io};
+ 
+ use anyhow::{Result, anyhow};
+-use chrono::Local;
++use chrono::{Local, NaiveDate};
+ use getopts::{Matches, Options};
+ use termcolor::{Color, ColorSpec};
+ use unicode_width::UnicodeWidthStr;
+@@ -53,6 +53,7 @@
+     ListContexts,
+     ListHashtags,
+     Agenda,
++    Plan,
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -124,6 +125,9 @@
+     pub time_range: Option<String>,
+     // Interval between time slots in the agenda
+     pub slot: Option<String>,
++    // The first day of a plan, and the number of days
++    pub plan_from: Option<NaiveDate>,
++    pub plan_days: u16,
+     // Hide section 'All day' in agenda
+     pub hide_all_day: bool,
+     // The list of special characters to display agenda
+@@ -154,6 +158,8 @@
+             on: None,
+             time_range: None,
+             slot: None,
++            plan_from: None,
++            plan_days: 7,
+             hide_all_day: false,
+             marks: None,
+             on_fields: None,
+@@ -346,6 +352,8 @@
+         `ttdl stats` - detailed view with additional grouping by project and displaying total time spent on each group
+     agenda | ag - show a list of tasks for a single day as an agenda (i.e, dispalys a timetable and tasks in each time slot)
+         `ttdl agenda --hide-all-day` - show agenda without footer with tasks that do not have any time slot defined
++    plan [FILTER] - shows how much work is due on each of the coming days
++        `ttdl plan --days=14 +garden` - what is due in the garden in the next two weeks
+     "#;
+     println!("{commands}\n\n{filter}\n\n{newones}\n\n{extras}");
+ }
+@@ -369,6 +377,7 @@
+         "lc" | "listcon" | "listcontexts" => RunMode::ListContexts,
+         "lh" | "listhash" | "listhashtags" => RunMode::ListHashtags,
+         "ag" | "agenda" => RunMode::Agenda,
++        "plan" => RunMode::Plan,
+         _ => RunMode::None,
+     }
+ }
+@@ -1694,6 +1703,8 @@
+         "[MESSAGE]",
+     );
+     opts.optflag("", "list-sources", "Show info about all task lists");
++    opts.optopt("", "from", "The first day of a plan, default is today", "YYYY-MM-DD");
++    opts.optopt("", "days", "The number of days in a plan, from 1 to 366. Default is 7", "[DAYS]");
+ 
+     let matches: Matches = match opts.parse(&args[1..]) {
+         Ok(m) => m,
+@@ -1849,6 +1860,18 @@
+     conf.hide_all_day = conf.hide_all_day || matches.opt_present("hide-all-day");
+     conf.hide_all_day = conf.hide_all_day && !matches.opt_present("no-hide-all-day");
+     conf.list_sources = matches.opt_present("list-sources");
++    if let Some(s) = matches.opt_str("from") {
++        match NaiveDate::parse_from_str(&s, "%Y-%m-%d") {
++            Ok(date) => conf.plan_from = Some(date),
++            Err(_) => return Err(anyhow!(terr::TodoError::InvalidValue(s, "first day of a plan".to_string()))),
++        }
++    }
++    if let Some(s) = matches.opt_str("days") {
++        match s.parse::<u16>() {
++            Ok(days) if (1..=366).contains(&days) => conf.plan_days = days,
++            _ => return Err(anyhow!(terr::TodoError::InvalidValue(s, "number of days in a plan".to_string()))),
++        }
++    }
+ 
+     let mut idx: usize = 0;
+     if idx >= matches.free.len() && !conf.stdin {
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -8,6 +8,7 @@
+ mod fmt;
+ #[cfg(feature = "markdown")]
+ mod md;
++mod plan;
+ mod stats;
+ mod subj_clean;
+ mod tml;
+@@ -40,10 +41,7 @@
+     fn(tasks: &mut Vec<todotxt::Task>, ids: Option<&todo::IDVec>, mode: todotxt::CompletionConfig) -> todo::ChangedVec;
+ 
+ fn task_is_hidden(task: &todotxt::Task) -> bool {
+-    match task.tags.get(TASK_HIDDEN_FLD) {
+-        Some(val) => val != TASK_HIDDEN_OFF,
+-        None => false,
+-    }
++    task.tags.get(TASK_HIDDEN_FLD).is_some_and(|val| val != TASK_HIDDEN_OFF)
+ }
+ 
+ fn is_filter_empty(flt: &tfilter::Conf) -> bool {
+@@ -894,6 +892,11 @@
+     Ok(())
+ }
+ 
++fn task_plan(stdout: &mut StandardStream, tasks: &todo::TaskSlice, conf: &conf::Conf) -> io::Result<()> {
++    let todos = filter_tasks(tasks, conf);
++    plan::show_plan(stdout, tasks, &todos, conf)
++}
++
+ fn task_start_stop(
+     stdout: &mut StandardStream,
+     tasks: &mut todo::TaskVec,
+@@ -952,13 +955,19 @@
+     new_date
+ }
+ 
++// The first date of a recurrence that is not before `after`
++fn first_date_from(rec: &todotxt::Recurrence, start: NaiveDate, after: NaiveDate) -> NaiveDate {
++    let mut date = rec.next_date(start);
++    while date <= after {
++        date = rec.next_date(date);
++    }
++    date
++}
++
+ fn postpone_move_date_after(todo: &mut todotxt::Task, rec: &todotxt::Recurrence, after: NaiveDate) -> NaiveDate {
+     let now = chrono::Local::now().date_naive();
+     let dt = if let Some(dd) = todo.due_date { dd } else { now };
+-    let mut new_due = rec.next_date(dt);
+-    while new_due < after {
+-        new_due = rec.next_date(new_due);
+-    }
++    let new_due = first_date_from(rec, dt, after);
+     todo.update_tag_with_value(todotxt::DUE_TAG, &todotxt::format_date(new_due));
+     todo.due_date = Some(new_due);
+     new_due
+@@ -1382,6 +1391,7 @@
+         conf::RunMode::ListContexts => task_list_contexts(&mut stdout, &tasks, &conf),
+         conf::RunMode::ListHashtags => task_list_hashtags(&mut stdout, &tasks, &conf),
+         conf::RunMode::Agenda => task_list_agenda(&mut stdout, &tasks, &conf),
++        conf::RunMode::Plan => task_plan(&mut stdout, &tasks, &conf),
+         _ => Ok(()),
+     };
+     if let Err(e) = err
+diff --git a/src/plan.rs b/src/plan.rs
+new file mode 100644
+--- /dev/null
++++ b/src/plan.rs
+@@ -0,0 +1,139 @@
++//! The command `plan`: how much work is due on each of the coming days
++
++use std::io::{self, Write};
++
++use chrono::{Duration, Months, NaiveDate};
++use termcolor::StandardStream;
++use todo_lib::{todo, todotxt};
++
++use crate::conf;
++
++const ESTIMATE_TAG: &str = "est";
++
++/// One line of the plan: the numbers of its tasks and how long they take together
++#[derive(Default)]
++struct Line {
++    ids: Vec<usize>,
++    minutes: u32,
++}
++
++impl Line {
++    fn add(&mut self, id: usize, minutes: u32) {
++        self.ids.push(id);
++        self.minutes += minutes;
++    }
++
++    fn print(&self, stdout: &mut StandardStream, name: &str) -> io::Result<()> {
++        let ids: Vec<String> = self.ids.iter().map(|id| id.to_string()).collect();
++        let line = format!("{name:<14} {:>5} {:>8}  {}", ids.len(), format_minutes(self.minutes), ids.join(" "));
++        writeln!(stdout, "{}", line.trim_end())
++    }
++}
++
++/// Reads `45m`, `2h`, and `1h30m`. Returns the number of minutes
++fn parse_estimate(value: &str) -> Option<u32> {
++    let number = |s: &str| if s.starts_with('+') { None } else { s.parse::<u16>().ok().map(u32::from) };
++    let (hours, rest) = match value.split_once('h') {
++        Some((h, rest)) => (number(h)? * 60, rest),
++        None => (0, value),
++    };
++    if rest.is_empty() && !value.is_empty() {
++        return Some(hours);
++    }
++    Some(hours + number(rest.strip_suffix('m')?)?)
++}
++
++fn format_minutes(total: u32) -> String {
++    match (total / 60, total % 60) {
++        (0, m) => format!("{m}m"),
++        (h, 0) => format!("{h}h"),
++        (h, m) => format!("{h}h{m}m"),
++    }
++}
++
++/// When a task that was due on `previous` comes back
++fn come_back(rec: &todotxt::Recurrence, previous: NaiveDate) -> Option<NaiveDate> {
++    let count = u32::from(rec.count);
++    match rec.period {
++        // `next_date` moves the last day of a month to the last day of the next one, so months are added here
++        todotxt::Period::Month => previous.checked_add_months(Months::new(count)),
++        todotxt::Period::Year => previous.checked_add_months(Months::new(count * 12)),
++        _ => Some(rec.next_date(previous)),
++    }
++}
++
++/// All dates of a task from `from` to `last`
++fn dates_between(task: &todotxt::Task, due: NaiveDate, from: NaiveDate, last: NaiveDate) -> Vec<NaiveDate> {
++    let mut dates = Vec::new();
++    let mut day = due;
++    while day < last {
++        if day >= from {
++            dates.push(day);
++        }
++        let Some(rec) = &task.recurrence else { break };
++        match come_back(rec, day) {
++            Some(next) if next > day => day = next,
++            _ => break,
++        }
++    }
++    dates
++}
++
++pub fn show_plan(
++    stdout: &mut StandardStream,
++    tasks: &todo::TaskSlice,
++    ids: &todo::IDSlice,
++    conf: &conf::Conf,
++) -> io::Result<()> {
++    let from = conf.plan_from.unwrap_or_else(|| chrono::Local::now().date_naive());
++    let last = from + Duration::days(i64::from(conf.plan_days) - 1);
++    let mut overdue = Line::default();
++    let mut undated = Line::default();
++    let mut days: Vec<Line> = (0..conf.plan_days).map(|_| Line::default()).collect();
++
++    for (index, &id) in ids.iter().enumerate() {
++        let task = &tasks[id];
++        let minutes = task.tags.get(ESTIMATE_TAG).and_then(|value| parse_estimate(value)).unwrap_or(0);
++        let Some(due) = task.due_date else {
++            undated.add(index + 1, minutes);
++            continue;
++        };
++        if due < from {
++            overdue.add(index + 1, minutes);
++        }
++        for (n, day) in dates_between(task, due, from, last).into_iter().enumerate() {
++            let line = &mut days[(day - from).num_days() as usize];
++            line.add(index + 1, if n == 0 { minutes } else { 0 });
++        }
++    }
++
++    writeln!(stdout, "{:<14} {:>5} {:>8}  Todos", "Day", "Count", "Time")?;
++    overdue.print(stdout, "overdue")?;
++    for (index, line) in days.iter().enumerate() {
++        let day = from + Duration::days(index as i64);
++        line.print(stdout, &day.format("%a %Y-%m-%d").to_string())?;
++    }
++    undated.print(stdout, "no date")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn estimates() {
++        assert_eq!(parse_estimate("45m"), Some(45));
++        assert_eq!(parse_estimate("2h"), Some(120));
++        assert_eq!(parse_estimate("1h30m"), Some(90));
++        assert_eq!(parse_estimate("soon"), None);
++        assert_eq!(format_minutes(0), "0m");
++        assert_eq!(format_minutes(150), "2h30m");
++    }
++
++    #[test]
++    fn weekly_task() {
++        let day = |d| NaiveDate::from_ymd_opt(2026, 3, d).unwrap();
++        let task = todotxt::Task::parse("water the plants due:2026-03-02 rec:1w", day(1));
++        assert_eq!(dates_between(&task, day(2), day(1), day(20)), vec![day(2), day(9), day(16)]);
++    }
++}

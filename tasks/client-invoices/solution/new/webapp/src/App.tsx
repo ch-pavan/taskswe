@@ -1,0 +1,277 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import type { Invoice, TimeEntry } from './types';
+import { isToday } from 'date-fns/isToday';
+import { isSameWeek } from 'date-fns/isSameWeek';
+import { formatDuration, clientOrFallback, entryDuration } from './entryTimes';
+
+import { v4 as uuid } from 'uuid';
+
+import { useServerArray } from './hooks/useServerArray';
+import { fetchInvoices } from './services/invoiceService';
+import { invoiceNumbers } from './invoices';
+
+
+import Header from './components/Header';
+import TimeTracker from './components/TimeTracker';
+import TimeTable from './components/TimeTable';
+import EditModal from './components/EditModal';
+import ConfirmDialog from './components/ConfirmDialog';
+import SettingsModal from './components/SettingsModal';
+import InvoicesModal from './components/InvoicesModal';
+import SettingsFields from './components/SettingsFields';
+import NavDrawer, { MenuButton, AppFooter } from './components/NavDrawer';
+import type { Tab } from './components/NavDrawer';
+import { reportStorageError } from './hooks/persist';
+import { AppProvider, useAppContext } from './contexts/AppContext';
+
+const AppContent: React.FC = () => {
+  const { t, settings } = useAppContext();
+  const [tab, setTab] = useState<Tab>('track');
+  const [isMenuOpen, setIsMenuOpen] = useState(false);
+
+  const [timeEntries, setTimeEntries, isLoadingEntries, reloadEntries] = useServerArray<TimeEntry>("times.json");
+
+  const [isTracking, setIsTracking] = useState<boolean>(false);
+  const [currentEntry, setCurrentEntry] = useState<Partial<TimeEntry> | null>(null);
+  const [editingEntry, setEditingEntry] = useState<TimeEntry | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+
+  const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [isInvoicesOpen, setIsInvoicesOpen] = useState(false);
+  const [lockedEntry, setLockedEntry] = useState<TimeEntry | null>(null);
+  const numbers = useMemo(() => invoiceNumbers(invoices), [invoices]);
+
+  // Entries and invoices as they are on the server: another computer can have changed them.
+  const refresh = useCallback(async () => {
+    try {
+      await reloadEntries();
+      setInvoices(await fetchInvoices());
+    } catch (err) {
+      reportStorageError('Laden der Rechnungen fehlgeschlagen:', err);
+    }
+  }, [reloadEntries]);
+
+  useEffect(() => {
+    fetchInvoices().then(setInvoices).catch(err => reportStorageError('Laden der Rechnungen fehlgeschlagen:', err));
+    const onChanged = () => { refresh(); };
+    window.addEventListener('pw-data-changed', onChanged);
+    return () => window.removeEventListener('pw-data-changed', onChanged);
+  }, [refresh]);
+
+  const openInvoices = () => {
+    refresh();
+    setIsInvoicesOpen(true);
+  };
+
+  const editEntry = (entry: TimeEntry) => (numbers.has(entry.id) ? setLockedEntry(entry) : setEditingEntry(entry));
+
+  const [hasStorageError, setHasStorageError] = useState(false);
+  useEffect(() => {
+    const onStorageError = () => setHasStorageError(true);
+    window.addEventListener('pw-storage-error', onStorageError);
+    return () => window.removeEventListener('pw-storage-error', onStorageError);
+  }, []);
+
+  useEffect(() => {
+    const runningEntry = timeEntries.find(e => e.end === null);
+    if (runningEntry) {
+      setIsTracking(true);
+      setCurrentEntry(runningEntry);
+    } else {
+      setIsTracking(false);
+      setCurrentEntry(null);
+    }
+  }, [timeEntries]);
+
+  const handleStartTracking = useCallback((client: string, activity: string) => {
+    if (isTracking) return;
+
+    const newEntry: TimeEntry = {
+      id: uuid(),
+      start: Date.now(),
+      end: null,
+      client: clientOrFallback(client, t('clientFallback')),
+      activity,
+    };
+
+    setIsTracking(true);
+    setCurrentEntry(newEntry);
+
+    setTimeEntries(prev =>
+      [...prev, newEntry].sort((a, b) => b.start - a.start)
+    );
+  }, [isTracking, setTimeEntries, t]);
+
+  const handleStopTracking = useCallback(() => {
+    if (!isTracking || !currentEntry) return;
+
+    const endTime = Date.now();
+
+    setTimeEntries(prev =>
+      prev.map(e =>
+        e.id === currentEntry.id ? { ...e, end: endTime } : e
+      )
+    );
+
+    setIsTracking(false);
+    setCurrentEntry(null);
+  }, [isTracking, currentEntry, setTimeEntries]);
+
+  const handleUpdateCurrentActivity = useCallback((activity: string) => {
+    if (!isTracking || !currentEntry) return;
+
+    setTimeEntries(prev =>
+      prev.map(e =>
+        e.id === currentEntry.id ? { ...e, activity } : e
+      )
+    );
+
+    setCurrentEntry(prev => prev ? { ...prev, activity } : null);
+  }, [isTracking, currentEntry, setTimeEntries]);
+
+  const handleUpdateEntry = (updatedEntry: TimeEntry) => {
+    const normalized = {
+      ...updatedEntry,
+      client: clientOrFallback(updatedEntry.client, t('clientFallback')),
+    };
+    setTimeEntries(prev =>
+      prev.map(e => e.id === normalized.id ? normalized : e)
+    );
+    setEditingEntry(null);
+  };
+
+  const confirmDelete = () => {
+    setTimeEntries(prev => prev.filter(e => e.id !== deletingId));
+    setDeletingId(null);
+    setEditingEntry(null);
+  };
+
+  const finishedEntries = useMemo(() => timeEntries.filter(e => e.end !== null), [timeEntries]);
+
+  const clients = useMemo(() => [...new Set(
+    [...timeEntries].sort((a, b) => b.start - a.start).map(e => e.client).filter(Boolean)
+  )], [timeEntries]);
+
+  const totals = useMemo(() => {
+    const now = new Date();
+    let today = 0;
+    let week = 0;
+    for (const e of timeEntries) {
+      if (e.end === null) continue;
+      const duration = entryDuration(e, settings);
+      if (isToday(e.start)) today += duration;
+      if (isSameWeek(e.start, now, { weekStartsOn: 1 })) week += duration;
+    }
+    return { today: formatDuration(today), week: formatDuration(week) };
+  }, [timeEntries, settings]);
+
+
+  const paneVisibility = (owner: Tab) => `${tab === owner ? 'flex' : 'hidden'} lg:flex`;
+
+  return (
+    <div className="h-dvh overflow-hidden flex flex-col bg-darker text-light font-sans pb-[env(safe-area-inset-bottom,0px)] lg:pb-0">
+      {hasStorageError && (
+        <div role="alert" className="flex-none bg-card text-danger border-b border-divider px-5 py-2.5 text-sm text-center">
+          {t('storageError')}
+        </div>
+      )}
+      <Header
+        onOpenSettings={() => setIsSettingsModalOpen(true)}
+        onOpenExport={() => setIsExportModalOpen(true)}
+        onOpenInvoices={openInvoices}
+      />
+      <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[400px_1fr]">
+        <aside className={`${paneVisibility('track')} flex-1 flex-col gap-[18px] bg-dark pt-3 px-5 pb-5 lg:p-[26px] min-h-0 overflow-y-auto`}>
+          <div className="lg:hidden flex items-center gap-2.5 min-w-0">
+            <MenuButton onClick={() => setIsMenuOpen(true)} />
+            <span className="min-w-0 truncate text-[28px] font-semibold text-light tracking-[-0.02em]">{t('navTrack')}</span>
+          </div>
+          <TimeTracker
+            isTracking={isTracking}
+            onStart={handleStartTracking}
+            onStop={handleStopTracking}
+            currentEntry={currentEntry}
+            onUpdateCurrentActivity={handleUpdateCurrentActivity}
+            onEditCurrent={() => currentEntry && setEditingEntry(currentEntry as TimeEntry)}
+            todayTotal={totals.today}
+            weekTotal={totals.week}
+            clients={clients}
+          />
+          <AppFooter className="max-lg:hidden mt-auto flex-none pt-2" />
+        </aside>
+
+        <TimeTable
+          className={paneVisibility('history')}
+          entries={finishedEntries}
+          isLoading={isLoadingEntries}
+          onEdit={editEntry}
+          invoiceNumbers={numbers}
+          isExportOpen={isExportModalOpen}
+          onCloseExport={() => setIsExportModalOpen(false)}
+          onOpenExport={() => setIsExportModalOpen(true)}
+          menuButton={<MenuButton onClick={() => setIsMenuOpen(true)} />}
+        />
+
+        <section className={`${tab === 'more' ? 'flex' : 'hidden'} lg:hidden flex-col gap-4 pt-3 px-5 pb-5 min-h-0 overflow-y-auto`}>
+          <div className="flex-none flex items-center gap-2.5">
+            <MenuButton onClick={() => setIsMenuOpen(true)} />
+            <span className="text-[28px] font-semibold text-light tracking-[-0.02em]">{t('settingsTitle')}</span>
+          </div>
+          <div className="flex-none"><SettingsFields /></div>
+        </section>
+      </div>
+      {isMenuOpen && (
+        <NavDrawer active={tab} onChange={setTab} onClose={() => setIsMenuOpen(false)} onOpenInvoices={openInvoices} />
+      )}
+      {editingEntry && (
+        <EditModal
+          entry={editingEntry}
+          onClose={() => setEditingEntry(null)}
+          onSave={handleUpdateEntry}
+          onDelete={setDeletingId}
+          clients={clients}
+        />
+      )}
+      {deletingId && (
+        <ConfirmDialog
+          message={t('confirmDeleteEntry')}
+          confirmLabel={t('delete')}
+          onConfirm={confirmDelete}
+          onCancel={() => setDeletingId(null)}
+        />
+      )}
+      {lockedEntry && (
+        <ConfirmDialog
+          message={t('invoiceLocked', { number: numbers.get(lockedEntry.id) ?? '' })}
+          onCancel={() => setLockedEntry(null)}
+        />
+      )}
+      {isInvoicesOpen && (
+        <InvoicesModal
+          entries={timeEntries}
+          invoices={invoices}
+          clients={clients}
+          onChange={setInvoices}
+          onRefresh={refresh}
+          onClose={() => setIsInvoicesOpen(false)}
+        />
+      )}
+      <SettingsModal
+        isOpen={isSettingsModalOpen}
+        onClose={() => setIsSettingsModalOpen(false)}
+      />
+    </div>
+  );
+}
+
+const App: React.FC = () => {
+  return (
+    <AppProvider>
+      <AppContent />
+    </AppProvider>
+  );
+};
+
+export default App;

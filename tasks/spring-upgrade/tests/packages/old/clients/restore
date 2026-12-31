@@ -1,0 +1,15 @@
+#!/bin/bash
+# clients/restore FOLDER : adds everything from a backup that isn't there any more
+set -euo pipefail
+url=${EXPENSES_URL:-http://localhost:8080}/api/v1 login=${EXPENSES_LOGIN:-admin:admin}
+for what in category expenses; do
+  while read -r line; do
+    name=$(jq -r .name <<< "$line")
+    answer=$(curl -sS -u "$login" -H 'Content-Type: application/json' -d "$line" -w '\n%{http_code}' "$url/$what/")
+    case $(tail -1 <<< "$answer") in
+      200) echo "$what: $name added" ;;
+      500) grep -q 'exists' <<< "$answer" && echo "$what: $name is there" || { echo "$what: $name failed"; exit 1; } ;;
+      *) echo "$what: $name failed"; exit 1 ;;
+    esac
+  done < "$1/$what"
+done

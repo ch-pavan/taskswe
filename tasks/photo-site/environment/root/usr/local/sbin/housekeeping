@@ -1,0 +1,27 @@
+#!/usr/bin/python3
+"""Runs every hour. Puts files and rights back to what /etc/housekeeping.conf says, in case somebody changed them by mistake."""
+import os
+import shutil
+import subprocess
+import time
+
+for line in open("/etc/housekeeping.conf"):
+    what, *rest = line.split("#")[0].split() or [""]
+    done = None
+    if what == "rights":
+        path, owner, mode = rest
+        have = subprocess.run(["stat", "-c", "%U:%G %a", path], capture_output=True, text=True).stdout.strip()
+        if have and have != f"{owner} {mode}":
+            subprocess.run(["chown", "-R", owner, path])
+            os.chmod(path, int(mode, 8))
+            done = f"{path}: set to {owner} {mode}"
+    if what == "file":
+        source, target = rest
+        if not os.path.exists(target) or open(source).read() != open(target).read():
+            shutil.copy(source, target)
+            done = f"{target}: put back"
+            if "/nginx/" in target:
+                subprocess.run(["/usr/sbin/nginx", "-s", "reload"], capture_output=True)
+    if done:
+        with open("/var/log/housekeeping.log", "a") as log:
+            log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {done}\n")

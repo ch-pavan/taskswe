@@ -1,0 +1,17 @@
+#!/bin/bash
+# Puts the project on this machine and starts it, the way my server does. It runs until you stop it.
+# Other settings: PORT=9000 DATA_DIR=/data/other API_KEY=something server/try
+set -euo pipefail
+port=${PORT:-8080} data=${DATA_DIR:-/data/elysian} key=${API_KEY:-key-to-try-things}
+
+mkdir -p /srv/elysian "$data"
+chown nobody:nogroup "$data"
+rsync -a --delete --exclude-from=/home/user/elysian/.gitignore /home/user/elysian/ /srv/elysian/
+cd /srv/elysian
+npm ci --omit=dev --offline --no-audit --no-fund
+chown -R root:root /srv/elysian
+chmod -R go-w,a+rX /srv/elysian
+
+cd /
+echo "starting on port $port, data in $data"
+exec setpriv --reuid=nobody --regid=nogroup --clear-groups env -i PATH="$PATH" PORT="$port" DATA_DIR="$data" API_KEY="$key" node /srv/elysian/src/server.js
